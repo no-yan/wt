@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 )
 
@@ -56,7 +57,51 @@ func (wm *WorktreeManager) AddWorktree(repoPath, branch string) (string, error) 
 		return "", fmt.Errorf("failed to add worktree: %w", err)
 	}
 
+	wm.clonePaths(repoPath, worktreePath)
+
 	return worktreePath, nil
+}
+
+// clonePaths copies each path listed in the multi-valued `wt.clone` git config
+// (e.g. node_modules) from repoPath into the new worktree, because git checkout
+// never writes gitignored files.
+// A failed copy only warns: the worktree itself already exists.
+func (wm *WorktreeManager) clonePaths(repoPath, worktreePath string) {
+	// Exits non-zero when wt.clone is unset.
+	out, err := wm.runner.Run(fmt.Sprintf("git -C %s config --get-all wt.clone", shellescape(repoPath)))
+	if err != nil {
+		return
+	}
+
+	for _, p := range strings.Split(strings.TrimSpace(out), "\n") {
+		src := filepath.Join(repoPath, p)
+		dst := filepath.Join(worktreePath, p)
+		if _, err := os.Stat(src); err != nil {
+			continue
+		}
+		// cp -R into an existing directory would nest src inside it.
+		if _, err := os.Stat(dst); err == nil {
+			fmt.Fprintf(os.Stderr, "Warning: not cloning %s: already exists in the worktree\n", p)
+			continue
+		}
+		// An ignored parent directory is not checked out either.
+		_ = os.MkdirAll(filepath.Dir(dst), 0o755)
+		cmd := fmt.Sprintf("%s %s %s", cloneCommand(), shellescape(src), shellescape(dst))
+		if _, err := wm.runner.Run(cmd); err != nil {
+			fmt.Fprintf(os.Stderr, "Warning: failed to clone %s: %v\n", p, err)
+			continue
+		}
+		fmt.Printf("Cloned %s\n", p)
+	}
+}
+
+// cloneCommand copies a tree as copy-on-write where the filesystem supports it
+// and falls back to a plain copy elsewhere.
+func cloneCommand() string {
+	if runtime.GOOS == "darwin" {
+		return "cp -cR" // clonefile(2) on APFS
+	}
+	return "cp -R --reflink=auto" // GNU coreutils: Btrfs, XFS
 }
 
 func (wm *WorktreeManager) RemoveWorktree(repoPath, name string) error {
